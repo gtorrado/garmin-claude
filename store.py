@@ -245,7 +245,13 @@ class PgStore:
 
     def _connect(self):
         if self._conn is None or self._conn.closed:
-            self._conn = self._psycopg.connect(self._url, autocommit=True, row_factory=self._dict_row)
+            # Timeouts + TCP keepalives so a connection Neon (or the network) silently
+            # dropped fails fast and gets reopened, instead of blocking the sync forever.
+            self._conn = self._psycopg.connect(
+                self._url, autocommit=True, row_factory=self._dict_row,
+                connect_timeout=15, keepalives=1, keepalives_idle=60,
+                keepalives_interval=15, keepalives_count=4, tcp_user_timeout=60000,
+            )
         return self._conn
 
     def _run(self, sql: str, params: tuple, fetch: bool):

@@ -83,7 +83,9 @@ def _flatten(summary: dict) -> dict[str, Any]:
 def _status() -> dict:
     return {
         "last_sync_utc": store.get_meta("last_sync_utc"),
-        "last_sync_error": syncer.last_error,
+        "last_sync_error": syncer.last_error or store.get_meta("last_sync_error") or None,
+        "last_sync_error_utc": store.get_meta("last_sync_error_utc"),
+        "auto_sync_loop_alive_utc": store.get_meta("sync_loop_alive_utc"),
         "timezone": TZ,
         "history_target_days": BACKFILL_DAYS,
         "history_backfill_complete": int(store.get_meta("backfill_done_days") or 0) >= BACKFILL_DAYS,
