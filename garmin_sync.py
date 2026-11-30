@@ -342,6 +342,7 @@ class GarminSyncer:
         self.last_error: str | None = None
         self.call_delay = float(os.getenv("GARMIN_CALL_DELAY", "0.4"))
         self.after_sync: list[Callable[[], Any]] = []  # e.g. calendar cache refresh
+        self.heartbeat = time.monotonic()
 
     # -- auth ------------------------------------------------------------
     def today(self) -> date:
@@ -486,6 +487,7 @@ class GarminSyncer:
             self._save_tokens()
             self.store.set_meta("last_sync_utc", datetime.now(timezone.utc).isoformat(timespec="seconds"))
             self.last_error = None
+            self._note_error(None)
             for hook in self.after_sync:
                 try:
                     hook()
@@ -523,12 +525,44 @@ class GarminSyncer:
         self._save_tokens()
         self.store.set_meta("backfill_done_days", str(days))
 
+    def _note_error(self, msg: str | None) -> None:
+        """Keep the latest sync error in the database too, so it survives restarts and the
+        coach app (which reads meta.last_sync_error) can show it. Cleared on success."""
+        try:
+            self.store.set_meta("last_sync_error", msg or "")
+            if msg:
+                self.store.set_meta("last_sync_error_utc",
+                                    datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not save sync error: %s", e)
+
+    def _beat(self) -> None:
+        """The background loop is alive (checked by the watchdog, shown in sync status)."""
+        self.heartbeat = time.monotonic()
+        try:
+            self.store.set_meta("sync_loop_alive_utc",
+                                datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not save heartbeat: %s", e)
+
     def _guard(self, name: str, fn: Callable[[], Any]) -> None:
         try:
             fn()
         except Exception as e:  # noqa: BLE001
             self.last_error = f"{name}: {type(e).__name__}: {e}"
             log.exception("%s failed", name)
+            self._note_error(self.last_error)
+
+    def _watchdog(self, limit_s: float) -> None:
+        """If the sync loop stops beating (stuck on a dead network connection, say), exit
+        the process so Docker (restart: unless-stopped) starts a fresh one."""
+        while True:
+            time.sleep(60)
+            stale = time.monotonic() - self.heartbeat
+            if stale > limit_s:
+                log.error("Sync loop silent for %.0f min, restarting the server", stale / 60)
+                logging.shutdown()
+                os._exit(1)
 
     def run_backfill(self, days: int) -> None:
         if int(self.store.get_meta("backfill_done_days") or 0) >= days:
@@ -547,11 +581,17 @@ class GarminSyncer:
     def run_forever(self, interval_min: int, poll_min: int, backfill_days: int) -> None:
         """Refresh everything every `interval_min`; check for a new workout every `poll_min`
         and sync it straight away. History backfill runs in its own thread."""
+        self._beat()
+        # A normal sync takes seconds (a few minutes with rate limits). Allow plenty.
+        limit_s = max(poll_min, 10) * 60 + 45 * 60
+        threading.Thread(target=self._watchdog, args=(limit_s,), daemon=True).start()
         self._guard("initial sync", self.sync_recent)
         threading.Thread(target=self.run_backfill, args=(backfill_days,), daemon=True).start()
         last_full = time.monotonic()
         while True:
+            self._beat()
             time.sleep(poll_min * 60)
+            self._beat()
             if time.monotonic() - last_full >= interval_min * 60:
                 self._guard("scheduled sync", self.sync_recent)
                 last_full = time.monotonic()

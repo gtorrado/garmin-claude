@@ -116,6 +116,8 @@ The SQLite file stays in `deploy/data` untouched, so removing `DATABASE_URL` swi
 | `GARMIN_CALL_DELAY` | `0.4` | Pause between Garmin requests |
 | `DATABASE_URL` | (unset) | Postgres instead of SQLite, see above |
 | `DB_SCHEMA` | `garmin` | Postgres schema for the tables |
+| `HEVY2GARMIN_URL` | (unset) | Your hevy2garmin dashboard URL. With the secret below, the server asks it to sync while a recent strength workout still has no Hevy sets |
+| `HEVY2GARMIN_CRON_SECRET` | (unset) | hevy2garmin's `CRON_SECRET` |
 
 ## Security notes
 - The connector URL contains your secret — treat it like a password. Anyone with it can read your data.

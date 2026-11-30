@@ -9,7 +9,8 @@ import logging
 import os
 import statistics
 import threading
-from datetime import date, timedelta
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +84,9 @@ def _flatten(summary: dict) -> dict[str, Any]:
 def _status() -> dict:
     return {
         "last_sync_utc": store.get_meta("last_sync_utc"),
-        "last_sync_error": syncer.last_error,
+        "last_sync_error": syncer.last_error or store.get_meta("last_sync_error") or None,
+        "last_sync_error_utc": store.get_meta("last_sync_error_utc"),
+        "auto_sync_loop_alive_utc": store.get_meta("sync_loop_alive_utc"),
         "timezone": TZ,
         "history_target_days": BACKFILL_DAYS,
         "history_backfill_complete": int(store.get_meta("backfill_done_days") or 0) >= BACKFILL_DAYS,
@@ -204,6 +207,58 @@ def _refresh_calendar_cache() -> None:
 
 
 syncer.after_sync.append(_refresh_calendar_cache)
+
+# hevy2garmin on Vercel only runs its full sync once a day, and its Hevy webhook gives
+# up if the watch hadn't uploaded yet. So a gym session can sit in Garmin as a bare
+# "Strength" (no sets or weights) until the next morning. If HEVY2GARMIN_URL and
+# HEVY2GARMIN_CRON_SECRET are set, nudge its sync while a recent strength workout
+# still has no Hevy details: at most every 30 min, for up to 12 h after it started.
+H2G_URL = os.getenv("HEVY2GARMIN_URL", "").rstrip("/")
+H2G_SECRET = os.getenv("HEVY2GARMIN_CRON_SECRET", "")
+
+
+def strength_waiting_for_hevy(acts: list[dict], now_local: datetime, hours: int = 12) -> list[dict]:
+    """Recent strength workouts that hevy2garmin hasn't filled in yet."""
+    out = []
+    for a in acts:
+        if "strength" not in (a.get("type") or ""):
+            continue
+        if "hevy2garmin" in (a.get("description") or ""):
+            continue
+        try:
+            start = datetime.fromisoformat((a.get("start_local") or "").replace(" ", "T"))
+        except ValueError:
+            continue
+        if timedelta(0) <= now_local.replace(tzinfo=None) - start <= timedelta(hours=hours):
+            out.append(a)
+    return out
+
+
+def _nudge_hevy2garmin() -> None:
+    if not (H2G_URL and H2G_SECRET):
+        return
+    now = datetime.now(syncer.tz)
+    last = store.get_meta("hevy2garmin_nudge_utc")
+    if last and datetime.now(timezone.utc) - datetime.fromisoformat(last) < timedelta(minutes=30):
+        return
+    since = (now - timedelta(days=1)).date().isoformat()
+    waiting = strength_waiting_for_hevy(store.recent_activities(10, "strength", since), now)
+    if not waiting:
+        return
+    store.set_meta("hevy2garmin_nudge_utc", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    req = urllib.request.Request(f"{H2G_URL}/api/cron/sync",
+                                 headers={"Authorization": f"Bearer {H2G_SECRET}"})
+
+    def call() -> None:  # in its own thread: the sync can take a minute, don't hold the Garmin lock
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                log.info("Asked hevy2garmin to sync (%s waiting): HTTP %s", len(waiting), r.status)
+        except Exception as e:  # noqa: BLE001
+            log.warning("hevy2garmin sync request failed: %s", e)
+    threading.Thread(target=call, daemon=True).start()
+
+
+syncer.after_sync.append(_nudge_hevy2garmin)
 
 
 @mcp.tool()
