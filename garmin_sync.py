@@ -245,6 +245,18 @@ def extract_laps(splits: Any) -> list[dict]:
     return out
 
 
+def gear_names(gear: Any) -> list[str]:
+    """The shoes (or other gear) linked to a workout in Garmin Connect, by the name GT gave them."""
+    items = gear if isinstance(gear, list) else []
+    out = []
+    for x in items:
+        if isinstance(x, dict):
+            name = x.get("displayName") or x.get("customMakeModel") or x.get("modelName")
+            if name:
+                out.append(str(name))
+    return out
+
+
 def extract_activity_extras(full: Any) -> dict:
     """Metrics only in the full activity record (not the list view)."""
     s = g(full, "summaryDTO", default={}) or {}
@@ -450,13 +462,17 @@ class GarminSyncer:
         power = self._try(f"power zones {aid}", lambda c: c.get_activity_power_in_timezones(aid))
         weather = self._try(f"weather {aid}", lambda c: c.get_activity_weather(aid))
         prs = self._try(f"PRs {aid}", lambda c: c.get_personal_records_for_activity(aid))
+        gear = self._try(f"gear {aid}", lambda c: c.get_activity_gear(aid))
         sets = None
         a_type = (g(full, "activityTypeDTO", "typeKey") or "")
         if "strength" in a_type or "fitness" in a_type or "training" in a_type or a_type == "":
             sets = self._try(f"sets {aid}", lambda c: c.get_activity_exercise_sets(aid))
 
+        extras = extract_activity_extras(full)
+        if gear_names(gear):
+            extras["gear"] = gear_names(gear)
         details = clean({
-            "extra_metrics": extract_activity_extras(full),
+            "extra_metrics": extras,
             "laps": extract_laps(splits),
             "hr_zones": extract_zones(hr),
             "power_zones": extract_zones(power),

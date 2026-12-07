@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import statistics
 import threading
+import time
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -259,6 +261,33 @@ def _nudge_hevy2garmin() -> None:
 
 
 syncer.after_sync.append(_nudge_hevy2garmin)
+
+# Claudio PT (the coach app on Vercel) can only run its own jobs once a day on the free plan. Every
+# 15 min this server pings its /api/jobs/tick, so the morning briefing can arrive at GT's wake time and
+# decision cards can be pushed when they come up. The token lives in the shared database (meta table),
+# which the app reads to check the call, so no secret has to be copied by hand. COACH_TICK=0 turns it off.
+COACH_URL = os.getenv("COACH_URL", "https://gtorrado-coach.vercel.app").rstrip("/")
+COACH_TICK_MIN = int(os.getenv("COACH_TICK_MIN", "15"))
+
+
+def coach_tick_token() -> str:
+    tok = store.get_meta("coach_tick_token")
+    if not tok:
+        tok = secrets.token_urlsafe(32)
+        store.set_meta("coach_tick_token", tok)
+    return tok
+
+
+def _coach_tick_loop() -> None:
+    while True:
+        try:
+            req = urllib.request.Request(f"{COACH_URL}/api/jobs/tick",
+                                         headers={"Authorization": f"Bearer {coach_tick_token()}"})
+            with urllib.request.urlopen(req, timeout=90) as r:
+                log.debug("Coach tick: HTTP %s", r.status)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Coach tick failed: %s", e)
+        time.sleep(COACH_TICK_MIN * 60)
 
 
 @mcp.tool()
@@ -533,6 +562,8 @@ def main() -> None:
         # The secret URL is the access control; Host/Origin checks would block claude.ai.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+    if os.getenv("COACH_TICK", "1") != "0" and COACH_URL:
+        threading.Thread(target=_coach_tick_loop, daemon=True).start()
     if os.getenv("DISABLE_SYNC") != "1":
         threading.Thread(target=syncer.run_forever, args=(SYNC_INTERVAL_MIN, POLL_MIN, BACKFILL_DAYS),
                          daemon=True).start()
